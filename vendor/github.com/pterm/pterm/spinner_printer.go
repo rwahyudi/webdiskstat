@@ -3,7 +3,6 @@ package pterm
 import (
 	"io"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/pterm/pterm/internal"
@@ -51,12 +50,6 @@ type SpinnerPrinter struct {
 	currentSequence string
 
 	Writer io.Writer
-	// Runtime synchronization backported for race-free spinner updates/stops.
-	mu       *sync.RWMutex
-	outputMu *sync.Mutex
-	wg       *sync.WaitGroup
-	stopCh   chan struct{}
-	stopOnce *sync.Once
 }
 
 // WithText adds a text to the SpinnerPrinter.
@@ -143,26 +136,16 @@ func (s *SpinnerPrinter) SetStartedAt(t time.Time) {
 // UpdateText updates the message of the active SpinnerPrinter.
 // Can be used live.
 func (s *SpinnerPrinter) UpdateText(text string) {
-	s.mu.Lock()
 	s.Text = text
-	style, messageStyle, writer, seq := s.Style, s.MessageStyle, s.Writer, s.currentSequence
-	s.mu.Unlock()
-	s.outputMu.Lock()
-	defer s.outputMu.Unlock()
 	if !RawOutput {
-		Fprinto(writer, "\033[K"+style.Sprint(seq)+" "+messageStyle.Sprint(text))
+		Fprinto(s.Writer, "\033[K"+s.Style.Sprint(s.currentSequence)+" "+s.MessageStyle.Sprint(s.Text))
 	} else {
-		Fprintln(writer, text)
+		Fprintln(s.Writer, s.Text)
 	}
 }
 
 // Start the SpinnerPrinter.
 func (s SpinnerPrinter) Start(text ...any) (*SpinnerPrinter, error) {
-	s.mu = &sync.RWMutex{}
-	s.outputMu = &sync.Mutex{}
-	s.wg = &sync.WaitGroup{}
-	s.stopCh = make(chan struct{})
-	s.stopOnce = &sync.Once{}
 	s.IsActive = true
 	s.startedAt = time.Now()
 	activeSpinnerPrinters = append(activeSpinnerPrinters, &s)
@@ -171,71 +154,45 @@ func (s SpinnerPrinter) Start(text ...any) (*SpinnerPrinter, error) {
 		s.Text = Sprint(text...)
 	}
 
-	sp := &s
-	sp.wg.Add(1)
 	go func() {
-		defer sp.wg.Done()
-		for {
-			sp.mu.RLock()
-			active, sequence := sp.IsActive, append([]string(nil), sp.Sequence...)
-			sp.mu.RUnlock()
-			if !active {
-				return
-			}
-			for _, seq := range sequence {
-				sp.mu.Lock()
-				if !sp.IsActive {
-					sp.mu.Unlock()
-					return
+		for s.IsActive {
+			for _, seq := range s.Sequence {
+				if !s.IsActive {
+					continue
 				}
-				style, messageStyle, timerStyle := sp.Style, sp.MessageStyle, sp.TimerStyle
-				text, writer := sp.Text, sp.Writer
-				showTimer, started, round, delay := sp.ShowTimer, sp.startedAt, sp.TimerRoundingFactor, sp.Delay
-				sp.currentSequence = seq
-				sp.mu.Unlock()
-				if !RawOutput {
-					timer := ""
-					if showTimer {
-						timer = " (" + time.Since(started).Round(round).String() + ")"
-					}
-					sp.outputMu.Lock()
-					Fprinto(writer, style.Sprint(seq)+" "+messageStyle.Sprint(text)+timerStyle.Sprint(timer))
-					sp.outputMu.Unlock()
+				if RawOutput {
+					time.Sleep(s.Delay)
+					continue
 				}
-				select {
-				case <-sp.stopCh:
-					return
-				case <-time.After(delay):
+
+				var timer string
+				if s.ShowTimer {
+					timer = " (" + time.Since(s.startedAt).Round(s.TimerRoundingFactor).String() + ")"
 				}
+				Fprinto(s.Writer, s.Style.Sprint(seq)+" "+s.MessageStyle.Sprint(s.Text)+s.TimerStyle.Sprint(timer))
+				s.currentSequence = seq
+				time.Sleep(s.Delay)
 			}
 		}
 	}()
-	return sp, nil
+	return &s, nil
 }
 
 // Stop terminates the SpinnerPrinter immediately.
 // The SpinnerPrinter will not resolve into anything.
 func (s *SpinnerPrinter) Stop() error {
-	s.mu.Lock()
 	if !s.IsActive {
-		s.mu.Unlock()
 		return nil
 	}
 	s.IsActive = false
-	writer, remove := s.Writer, s.RemoveWhenDone
-	s.mu.Unlock()
-	s.stopOnce.Do(func() { close(s.stopCh) })
-	s.wg.Wait()
-	s.outputMu.Lock()
-	defer s.outputMu.Unlock()
 	if RawOutput {
 		return nil
 	}
-	if remove {
-		fClearLine(writer)
-		Fprinto(writer)
+	if s.RemoveWhenDone {
+		fClearLine(s.Writer)
+		Fprinto(s.Writer)
 	} else {
-		Fprintln(writer)
+		Fprintln(s.Writer)
 	}
 	return nil
 }
